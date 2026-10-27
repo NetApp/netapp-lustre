@@ -394,6 +394,13 @@ int ofd_object_ff_update(const struct lu_env *env, struct ofd_object *fo,
 int ofd_precreate_objects(const struct lu_env *env, struct ofd_device *ofd,
 			  u64 id, struct ofd_seq *oseq, int nr, int sync,
 			  bool trans_local);
+bool ofd_object_lost(const struct lu_env *env, struct ofd_device *ofd,
+		     const struct lu_fid *fid);
+int ofd_object_recreate(const struct lu_env *env, struct ofd_device *ofd,
+			const struct lu_fid *fid);
+struct ofd_object *ofd_object_find_recreate(const struct lu_env *env,
+					    struct ofd_device *ofd,
+					    const struct lu_fid *fid);
 
 static inline void ofd_object_put(const struct lu_env *env,
 				  struct ofd_object *fo)
@@ -543,19 +550,19 @@ static inline bool ofd_layout_version_less(__u32 req_version,
 }
 
 static inline int ofd_seq_is_exhausted(struct ofd_device *ofd,
-				       const struct obdo *oa)
+				       const struct ost_id *oi)
 {
 	struct seq_server_site *ss = &ofd->ofd_seq_site;
 	__u64 seq_width = ss->ss_client_seq->lcs_width;
-	__u64 seq = ostid_seq(&oa->o_oi);
-	__u64 oid = ostid_id(&oa->o_oi);
+	__u64 seq = ostid_seq(oi);
+	__u64 oid = ostid_id(oi);
 
 	if (fid_seq_is_norm(seq))
 		return oid >= min(seq_width, OBIF_MAX_OID);
 	if (fid_seq_is_idif(seq) || fid_seq_is_mdt0(seq))
 		return oid >= min(seq_width, IDIF_MAX_OID);
 	CERROR("%s : invalid o_seq "DOSTID"\n",
-	       ofd_name(ofd), POSTID(&oa->o_oi));
+	       ofd_name(ofd), POSTID(oi));
 	return -EINVAL;
 }
 

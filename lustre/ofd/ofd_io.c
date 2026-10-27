@@ -601,6 +601,12 @@ static int ofd_preprw_read(const struct lu_env *env, struct obd_export *exp,
 
 	ofd_info(env)->fti_obj = fo;
 
+	if (!ofd_object_exists(fo)) {
+		rc = ofd_object_recreate(env, ofd, fid);
+		if (rc)
+			GOTO(obj_put, rc);
+	}
+
 	ofd_handle_attrs(env, ofd, fo, oa);
 
 	if (!ofd_object_exists(fo))
@@ -715,55 +721,6 @@ static int ofd_preprw_write(const struct lu_env *env, struct obd_export *exp,
 	LASSERT(env != NULL);
 	LASSERT(objcount == 1);
 
-	if (unlikely(test_bit(OBDF_RECOVERING, exp->exp_obd->obd_flags))) {
-		u64 seq = ostid_seq(&oa->o_oi);
-		u64 oid = ostid_id(&oa->o_oi);
-		struct ofd_seq *oseq;
-
-		oseq = ofd_seq_load(env, ofd, seq);
-		if (IS_ERR(oseq)) {
-			CERROR("%s: Can't find FID Sequence %#llx: rc = %d\n",
-			       ofd_name(ofd), seq, (int)PTR_ERR(oseq));
-			GOTO(out, rc = -EINVAL);
-		}
-
-		if (oid > ofd_seq_last_oid(oseq)) {
-			int sync = 0;
-			int diff;
-
-			mutex_lock(&oseq->os_create_lock);
-			diff = oid - ofd_seq_last_oid(oseq);
-
-			/* Do sync create if the seq is about to used up */
-			sync = ofd_seq_is_exhausted(ofd, oa);
-			if (sync < 0) {
-				mutex_unlock(&oseq->os_create_lock);
-				ofd_seq_put(env, oseq);
-				GOTO(out, rc = sync);
-			}
-
-			while (diff > 0) {
-				u64 next_id = ofd_seq_last_oid(oseq) + 1;
-				int count = ofd_precreate_batch(ofd, diff);
-
-				rc = ofd_precreate_objects(env, ofd, next_id,
-							   oseq, count, sync,
-							   false);
-				if (rc < 0) {
-					mutex_unlock(&oseq->os_create_lock);
-					ofd_seq_put(env, oseq);
-					GOTO(out, rc);
-				}
-
-				diff -= rc;
-			}
-
-			mutex_unlock(&oseq->os_create_lock);
-		}
-
-		ofd_seq_put(env, oseq);
-	}
-
 	/* Process incoming grant info, set OBD_BRW_GRANTED flag and grant some
 	 * space back if possible, we have to do this outside of the lock as
 	 * grant preparation may need to sync whole fs thus wait for all the
@@ -779,6 +736,12 @@ static int ofd_preprw_write(const struct lu_env *env, struct obd_export *exp,
 	LASSERT(fo != NULL);
 
 	ofd_info(env)->fti_obj = fo;
+
+	if (!ofd_object_exists(fo)) {
+		rc = ofd_object_recreate(env, ofd, fid);
+		if (rc)
+			GOTO(err_put, rc);
+	}
 
 	if (!ofd_object_exists(fo)) {
 		CERROR("%s: BRW to missing obj "DOSTID"\n",
@@ -870,10 +833,6 @@ err_commit:
 	tgt_grant_commit(exp, oa->o_grant_used, rc);
 	/* dealloc grants, client won't receive them */
 	tgt_grant_dealloc(exp, oa);
-out:
-	/* tgt_brw_write() processes the grant of a write that fails before
-	 * tgt_grant_prepare_write()
-	 */
 	return rc;
 }
 

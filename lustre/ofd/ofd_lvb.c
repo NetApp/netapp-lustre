@@ -45,20 +45,6 @@ static int ofd_lvbo_free(struct ldlm_resource *res)
 	return 0;
 }
 
-static bool ofd_resync_allowed(struct ofd_device *ofd)
-{
-	struct obd_device *obd = ofd_obd(ofd);
-
-	if (obd->obd_recovery_start == 0)
-		return false;
-
-	if (obd->obd_recovery_start + obd->obd_recovery_time_hard <
-	    ktime_get_seconds())
-		return false;
-
-	return true;
-}
-
 /**
  * ofd_lvbo_init() - Implementation of ldlm_valblock_ops::lvbo_init for OFD.
  * @res: Pointer to the ldlm_resource (Actual resource)
@@ -116,25 +102,20 @@ static int ofd_lvbo_init(struct ldlm_resource *res)
 		GOTO(out_lvb, rc = PTR_ERR(fo));
 
 	rc = ofd_attr_get(env, fo, &info->fti_attr);
-	if (rc) {
-		struct ofd_seq		*oseq;
-		__u64			 seq;
-
-		/* Object could be recreated during the first
-		 * CLEANUP_ORPHAN request. */
-		if (rc == -ENOENT) {
-			seq = fid_seq(&info->fti_fid);
-			oseq = ofd_seq_load(env, ofd, fid_seq_is_idif(seq) ?
-					    FID_SEQ_OST_MDT0 : seq);
-			if (!IS_ERR_OR_NULL(oseq)) {
-				if (!oseq->os_last_id_synced &&
-				    ofd_resync_allowed(ofd))
-					rc = -EINPROGRESS;
-				ofd_seq_put(env, oseq);
-			}
+	if (rc == -ENOENT) {
+		/* A lost object is recreated empty, so give it an empty LVB.
+		 * It is not recreated here, as orphan cleanup inits LVBs
+		 * holding os_create_lock.
+		 */
+		if (ofd_object_lost(env, ofd, &info->fti_fid)) {
+			info->fti_attr.la_valid = 0;
+			GOTO(out_obj, rc = 0);
 		}
-		GOTO(out_obj, rc);
+		/* or another request has just recreated it */
+		rc = ofd_attr_get(env, fo, &info->fti_attr);
 	}
+	if (rc)
+		GOTO(out_obj, rc);
 
 	lvb->lvb_size = info->fti_attr.la_size;
 	lvb->lvb_blocks = info->fti_attr.la_blocks;
@@ -147,8 +128,8 @@ static int ofd_lvbo_init(struct ldlm_resource *res)
 
 	CDEBUG(D_DLMTRACE,
 	       "res: "DFID" initial LVB size: %llu, mtime: %#llx, atime: %#llx, ctime: %#llx, blocks: %#llx\n",
-	       PFID(&info->fti_fid), lvb->lvb_size, lvb->lvb_mtime,
-	       lvb->lvb_atime, lvb->lvb_ctime, lvb->lvb_blocks);
+	       PFID(lu_object_fid(&fo->ofo_obj.do_lu)), lvb->lvb_size,
+	       lvb->lvb_mtime, lvb->lvb_atime, lvb->lvb_ctime, lvb->lvb_blocks);
 
 	info->fti_attr.la_valid = 0;
 

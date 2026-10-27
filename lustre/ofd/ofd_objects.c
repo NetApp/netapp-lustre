@@ -366,7 +366,9 @@ int ofd_precreate_objects(const struct lu_env *env, struct ofd_device *ofd,
 		}
 	}
 
-	/* Only needed for MDS+OSS rolling upgrade interop with 2.16+older. */
+	/* local for MDS+OSS rolling upgrade interop with 2.16 and older, and
+	 * for ofd_object_recreate()
+	 */
 	if (unlikely(trans_local))
 		rc = dt_trans_start_local(env, ofd->ofd_osd, th);
 	else
@@ -480,6 +482,187 @@ out:
 
 	LASSERT(ergo(objects == 0, rc < 0));
 	RETURN(objects > 0 ? objects : rc);
+}
+
+static bool ofd_seq_is_data(u64 seq)
+{
+	return fid_seq_is_norm(seq) || fid_seq_is_mdt0(seq);
+}
+
+/*
+ * An OST restart loses the objects it had precreated but not committed, which
+ * are those above its LAST_ID. An MDT that takes part in the OST's recovery
+ * replays its precreates, which recreates them. An MDT that restarted too
+ * recreates them in orphan cleanup after its own recovery, which may finish
+ * long after the OST's. Until the MDT has sent a create for the sequence, a
+ * missing object above LAST_ID may be a lost one rather than one destroyed.
+ */
+static bool ofd_recreate_window(struct ofd_device *ofd)
+{
+	struct obd_device *obd = ofd_obd(ofd);
+
+	if (test_bit(OBDF_RECOVERING, obd->obd_flags))
+		return true;
+
+	return obd->obd_recovery_start != 0 &&
+	       obd->obd_recovery_start + obd->obd_recovery_time_hard >=
+	       ktime_get_seconds();
+}
+
+static bool ofd_object_may_be_lost(struct ofd_device *ofd,
+				   struct ofd_seq *oseq, u64 oid)
+{
+	u64 last_id = ofd_seq_last_oid(oseq);
+
+	/* orphan cleanup destroys at most this many unused objects */
+	if (oid <= last_id || oid - last_id > OST_MAX_PRECREATE)
+		return false;
+
+	return !oseq->os_last_id_synced && ofd_recreate_window(ofd);
+}
+
+/**
+ * ofd_object_lost() - Is a missing object one an OST restart may have lost?
+ * @env: execution environment
+ * @ofd: OFD device
+ * @fid: FID of the missing object
+ *
+ * Return: %true if the object may yet be recreated by the MDT
+ */
+bool ofd_object_lost(const struct lu_env *env, struct ofd_device *ofd,
+		     const struct lu_fid *fid)
+{
+	struct ofd_seq *oseq;
+	struct ost_id oi;
+	bool lost;
+
+	if (!ofd_recreate_window(ofd) || fid_to_ostid(fid, &oi) ||
+	    !ofd_seq_is_data(ostid_seq(&oi)))
+		return false;
+
+	oseq = ofd_seq_load(env, ofd, ostid_seq(&oi));
+	if (IS_ERR(oseq))
+		return false;
+
+	lost = ofd_object_may_be_lost(ofd, oseq, ostid_id(&oi));
+	ofd_seq_put(env, oseq);
+
+	return lost;
+}
+
+/**
+ * ofd_object_recreate() - Recreate a missing object an OST restart lost
+ * @env: execution environment
+ * @ofd: OFD device
+ * @fid: FID of the missing object
+ *
+ * If @fid may be a lost object (see ofd_object_may_be_lost()), create the
+ * objects of its sequence from LAST_ID up to it, as orphan cleanup would.
+ * This overwrites fields of ofd_thread_info, fti_attr and fti_fid among them.
+ *
+ * Return:
+ * * %0 if the objects were created or @fid is not a lost object
+ * * %negative value on error
+ */
+int ofd_object_recreate(const struct lu_env *env, struct ofd_device *ofd,
+			const struct lu_fid *fid)
+{
+	struct ofd_seq *oseq;
+	time64_t enough_time;
+	struct ost_id oi;
+	u64 oid;
+	int sync;
+	int rc;
+
+	ENTRY;
+
+	if (!ofd_recreate_window(ofd) || fid_to_ostid(fid, &oi) ||
+	    !ofd_seq_is_data(ostid_seq(&oi)))
+		RETURN(0);
+	oid = ostid_id(&oi);
+
+	down_read(&ofd->ofd_lastid_rwsem);
+	oseq = ofd_seq_load(env, ofd, ostid_seq(&oi));
+	if (IS_ERR(oseq)) {
+		rc = PTR_ERR(oseq);
+		CERROR("%s: can't find FID sequence %#llx: rc = %d\n",
+		       ofd_name(ofd), ostid_seq(&oi), rc);
+		GOTO(out_sem, rc);
+	}
+
+	if (!ofd_object_may_be_lost(ofd, oseq, oid))
+		GOTO(out_put, rc = 0);
+
+	if (unlikely(ofd->ofd_lastid_rebuilding))
+		GOTO(out_put, rc = -EINPROGRESS);
+
+	mutex_lock(&oseq->os_create_lock);
+	if (!ofd_object_may_be_lost(ofd, oseq, oid))
+		GOTO(out_unlock, rc = 0);
+
+	sync = ofd_seq_is_exhausted(ofd, &oi);
+	if (sync < 0)
+		GOTO(out_unlock, rc = sync);
+
+	enough_time = ktime_get_seconds() + DISK_TIMEOUT;
+
+	CDEBUG(D_HA, "%s: recreating objects %llu to %llu of seq %#llx\n",
+	       ofd_name(ofd), ofd_seq_last_oid(oseq) + 1, oid, ostid_seq(&oi));
+
+	while (oid > ofd_seq_last_oid(oseq)) {
+		int count = ofd_precreate_batch(ofd,
+						oid - ofd_seq_last_oid(oseq));
+
+		/* Only replays may exceed the time limit. */
+		if (!test_bit(OBDF_RECOVERING, ofd_obd(ofd)->obd_flags) &&
+		    ktime_get_seconds() > enough_time)
+			GOTO(out_unlock, rc = -EINPROGRESS);
+
+		/* local, so that the request is not given a transno */
+		rc = ofd_precreate_objects(env, ofd, ofd_seq_last_oid(oseq) + 1,
+					   oseq, count, sync, true);
+		if (rc < 0)
+			GOTO(out_unlock, rc);
+	}
+	rc = 0;
+
+out_unlock:
+	mutex_unlock(&oseq->os_create_lock);
+out_put:
+	ofd_seq_put(env, oseq);
+out_sem:
+	up_read(&ofd->ofd_lastid_rwsem);
+	RETURN(rc);
+}
+
+/**
+ * ofd_object_find_recreate() - Find an existing object, recreating a lost one
+ * @env: execution environment
+ * @ofd: OFD device
+ * @fid: FID of the object
+ *
+ * As ofd_object_find_exists(), but first recreates the object if it is
+ * missing and may have been lost in an OST restart (see ofd_object_recreate()).
+ *
+ * Return: the object or an ERR_PTR()
+ */
+struct ofd_object *ofd_object_find_recreate(const struct lu_env *env,
+					    struct ofd_device *ofd,
+					    const struct lu_fid *fid)
+{
+	struct ofd_object *fo;
+	struct lu_fid f = *fid;
+	int rc;
+
+	fo = ofd_object_find_exists(env, ofd, &f);
+	if (!IS_ERR(fo) || PTR_ERR(fo) != -ENOENT)
+		return fo;
+
+	rc = ofd_object_recreate(env, ofd, &f);
+	if (rc)
+		return ERR_PTR(rc);
+
+	return ofd_object_find_exists(env, ofd, &f);
 }
 
 /**

@@ -501,6 +501,388 @@ test_12b() {
 }
 run_test 12b "write after OST failover to a missing object"
 
+# The tests below fail over the MDT and the OST together, as when they share
+# a server. The OST loses the objects it precreated after the replay barrier,
+# and the MDT recreates them only in its orphan cleanup, which runs after the
+# OST and the MDT have both recovered. Each test sends one kind of request in
+# that window, which OBD_FAIL_MDS_DELAY_DELORPHAN holds open, and expects the
+# OST to recreate the object rather than fail the request with -ENOENT.
+
+lost_object_check_env() {
+	(( $OST1_VERSION >= $(version_code 2.17.60.1) )) ||
+		skip "need OSS >= 2.17.60.1 for recreation beyond write replay"
+	remote_ost || skip "need remote OST"
+	remote_mds || skip "need remote MDS"
+}
+
+# lost_object_prepare <dir>: take replay barriers on mds1 and ost1 and use up
+# the precreated objects committed before them, so that files created in
+# <dir> afterwards get objects that the OST loses in the failover
+lost_object_prepare() {
+	local dir=$1
+
+	mkdir_on_mdt0 $dir || error "can't create $dir"
+	stack_trap "rm -rf $dir"
+	$LFS setstripe -o 0 $dir || error "can't setstripe $dir"
+	# get the client connected and holding grant: a write without grant
+	# is synchronous, and gets no reply from an OST behind the barrier
+	# A preceding replay barrier can leave read-only statfs cached on MDT0.
+	wait_for_function --quiet \
+		"dd if=/dev/zero of=$dir/file1 bs=1M count=1 conv=fsync" ||
+		error "can't write $dir/file1"
+
+	replay_barrier mds1
+	# Keep ZFS's read-only barrier out of the MDT's allocation checks.
+	#define OBD_FAIL_OST_STATFS_EINPROGRESS 0x231
+	do_facet ost1 $LCTL set_param fail_loc=0x231 ||
+		error "can't delay statfs"
+	replay_barrier_nodf ost1
+
+	createmany -o $dir/f 5000 || error "createmany failed"
+}
+
+# lost_object_failover: fail mds1 and ost1 together and return once the OST
+# has recovered, with the MDT's orphan cleanup held off for 45 seconds
+lost_object_failover() {
+	local dump=$TMP/$tfile.dump
+	local debug
+	local path
+
+	debug=$(do_facet ost1 "$LCTL get_param -n debug") ||
+		error "can't get OST debug mask"
+	stack_trap "do_facet ost1 $LCTL set_param debug=${debug// /+}" EXIT
+	path=$(do_facet ost1 "$LCTL get_param -n debug_path") ||
+		error "can't get OST debug path"
+	stack_trap "do_facet ost1 \"$LCTL set_param debug_path=$path; \
+		rm -f $dump.*\"" EXIT
+	echo "Failing mds1 and ost1"
+	shutdown_facet ost1
+	shutdown_facet mds1
+	change_active mds1
+	change_active ost1
+
+	mount_facet mds1 || error "Restart of mds1 failed"
+	#define OBD_FAIL_MDS_DELAY_DELORPHAN	 0x16e
+	do_facet mds1 "$LCTL set_param fail_loc=0x16e fail_val=45" ||
+		error "can't set fail_loc"
+	do_facet ost1 "$LCTL clear; rm -f $dump.*"
+	# Keep the recreation messages until lost_object_recreated reads them.
+	# A recovery longer than OBD_RECOVERY_TIME_SOFT dumps the log to $dump.
+	do_facet ost1 "$LCTL set_param debug=ha debug_path=$dump" ||
+		error "can't set OST debug mask"
+	PTLDEBUG=ha mount_facet ost1 || error "Restart of ost1 failed"
+	do_facet ost1 $LCTL set_param fail_loc=0
+	wait_recovery_complete ost1 || error "OST recovery not done"
+}
+
+# ost_object_id <file>: print the sequence and the ID of the object of <file>
+ost_object_id() {
+	$LFS getstripe $1 | awk '$1 ~ /^[0-9]+$/ && $4 ~ /^0x/ { print $4, $2 }'
+}
+
+# lost_object_log <log>: save the OST debug log since the failover in <log>
+lost_object_log() {
+	do_facet ost1 "ls $TMP/$tfile.dump.* 2>/dev/null |
+		xargs -rn1 $LCTL debug_file; $LCTL dk" > $1
+}
+
+# lost_object_recreated <file>...: check the OST recreated the objects of the
+# files
+lost_object_recreated() {
+	local log=$TMP/$tfile.ost.log
+	local file
+	local oid
+	local seq
+
+	lost_object_log $log
+	for file; do
+		read seq oid < <(ost_object_id $file)
+		[[ -n $oid ]] || error "no object for $file"
+		grep -q "recreating objects [0-9]* to $oid of seq $seq" $log ||
+			error "object $seq:$oid of $file was not recreated"
+	done
+	rm -f $log
+	clients_up || error "clients_up failed"
+}
+
+test_12c() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local pid
+
+	lost_object_prepare $dir
+
+	# the client holds the lock and the dirty pages, and sends no write
+	# until the OST is back
+	multiop_bg_pause $file Ow4096_yc || error "multiop failed"
+	pid=$!
+	stack_trap "kill -9 $pid 2>/dev/null || true"
+
+	lost_object_failover
+
+	kill -USR1 $pid
+	wait $pid || error "fsync after failover failed"
+	lost_object_recreated $file
+	(( $(stat -c %s $file) == 4096 )) ||
+		error "$file is $(stat -c %s $file) bytes, not 4096"
+}
+run_test 12c "write with cached lock to object lost in MDT and OST failover"
+
+test_12d() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+
+	lost_object_prepare $dir
+	# create the object without any OST request
+	$LFS setstripe -o 0 $file || error "can't create $file"
+
+	lost_object_failover
+
+	# OST_SYNC takes no lock, so nothing makes it wait for orphan cleanup
+	$MULTIOP $file oO_RDWR:yc || error "fsync failed"
+	lost_object_recreated $file
+}
+run_test 12d "fsync of object lost in MDT and OST failover"
+
+test_12e() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+
+	lost_object_prepare $dir
+	# the write and fsync are lost, but the read lock stays cached
+	$MULTIOP $file Ow4096yc || error "write $file failed"
+
+	lost_object_failover
+
+	dd if=$file of=/dev/null bs=4096 count=1 iflag=direct ||
+		error "read failed"
+	lost_object_recreated $file
+}
+run_test 12e "read with cached lock of object lost in MDT and OST failover"
+
+test_12f() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local pid
+
+	lost_object_prepare $dir
+
+	multiop_bg_pause $file Ow4096_T1024c || error "multiop failed"
+	pid=$!
+	stack_trap "kill -9 $pid 2>/dev/null || true"
+
+	lost_object_failover
+
+	kill -USR1 $pid
+	wait $pid || error "truncate after failover failed"
+	lost_object_recreated $file
+	(( $(stat -c %s $file) == 1024 )) ||
+		error "$file is $(stat -c %s $file) bytes, not 1024"
+}
+run_test 12f "truncate with cached lock of object lost in MDT and OST failover"
+
+test_12g() {
+	check_fallocate_or_skip ost1
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local pid
+
+	lost_object_prepare $dir
+
+	multiop_bg_pause $file Ow4096_c || error "multiop failed"
+	pid=$!
+	stack_trap "kill -9 $pid 2>/dev/null || true"
+
+	lost_object_failover
+
+	fallocate -l 16384 $file || error "fallocate failed"
+	kill -USR1 $pid
+	wait $pid || error "close failed"
+	lost_object_recreated $file
+}
+run_test 12g "fallocate with cached lock of object lost in MDT and OST failover"
+
+# ost_object_field <file> <field>: print a field of the debugfs stat of the
+# OST object of <file>, such as "User:" or "mtime:"
+ost_object_field() {
+	local file=$1
+	local field=$2
+	local path
+	local oid
+	local seq
+
+	read seq oid < <(ost_object_id $file)
+	path=/O/${seq#0x}/d$((oid % 32))/$(printf %x $oid)
+	do_facet ost1 "sync; $DEBUGFS -c -R 'stat $path' $(ostdevname 1)" \
+		2>/dev/null | awk -v f=$field '{ for (i = 1; i < NF; i++)
+			if ($i == f) { print $(i + 1); exit } }'
+}
+
+test_12h() {
+	[[ $(facet_fstype ost1) == ldiskfs ]] || skip "ldiskfs only"
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local uid
+	local i
+
+	lost_object_prepare $dir
+	$LFS setstripe -o 0 $file || error "can't create $file"
+
+	lost_object_failover
+
+	# the MDT sends the new owner to the OST object
+	chown $RUNAS_ID:$RUNAS_GID $file || error "chown failed"
+	for ((i = 0; i < 90; i++)); do
+		uid=$(ost_object_field $file User:)
+		[[ $uid == $RUNAS_ID ]] && break
+		sleep 1
+	done
+	[[ $uid == $RUNAS_ID ]] || error "OST object of $file owned by '$uid'"
+	lost_object_recreated $file
+}
+run_test 12h "chown of object lost in MDT and OST failover"
+
+test_12i() {
+	[[ $(facet_fstype ost1) == ldiskfs ]] || skip "ldiskfs only"
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local mtime=1500000000
+	local t
+	local i
+
+	lost_object_prepare $dir
+	$LFS setstripe -o 0 $file || error "can't create $file"
+
+	lost_object_failover
+
+	# the client sends the new mtime to the OST object
+	touch -m -d @$mtime $file || error "touch failed"
+	for ((i = 0; i < 90; i++)); do
+		t=$(ost_object_field $file mtime:)
+		[[ -n $t ]] && (( ${t%%:*} == mtime )) && break
+		sleep 1
+	done
+	[[ -n $t ]] && (( ${t%%:*} == mtime )) ||
+		error "mtime of OST object is '$t'"
+	lost_object_recreated $file
+}
+run_test 12i "setattr of object lost in MDT and OST failover"
+
+test_12j() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local start
+	local size
+
+	lost_object_prepare $dir
+	$LFS setstripe -o 0 $file || error "can't create $file"
+	cancel_lru_locks osc
+
+	lost_object_failover
+
+	# the glimpse must not wait for orphan cleanup
+	start=$SECONDS
+	size=$(stat -c %s $file) || error "stat failed"
+	(( size == 0 )) || error "$file is $size bytes, not 0"
+	(( SECONDS - start < 30 )) ||
+		error "stat took $((SECONDS - start)) seconds"
+	clients_up || error "clients_up failed"
+}
+run_test 12j "stat of object lost in MDT and OST failover"
+
+test_12k() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+
+	lost_object_prepare $dir
+	$LFS setstripe -o 0 $file || error "can't create $file"
+	cancel_lru_locks osc
+
+	lost_object_failover
+
+	# with no lock cached, OST_GETATTR takes a server-side lock
+	$LFS data_version -r $file || error "data_version failed"
+	lost_object_recreated $file
+}
+run_test 12k "data version of object lost in MDT and OST failover"
+
+test_12l() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local files=($dir/$tfile.fiemap $dir/$tfile.ladvise $dir/$tfile.seek)
+	local file
+
+	lost_object_prepare $dir
+	# in order of object ID, so that each request recreates its own
+	for file in ${files[@]}; do
+		$MULTIOP $file Ow4096yc || error "write $file failed"
+	done
+
+	lost_object_failover
+
+	filefrag -v ${files[0]} || error "fiemap failed"
+	$LFS ladvise -a willread -s 0 -e 4096 ${files[1]} ||
+		error "ladvise failed"
+	lseek_test -d 0 ${files[2]} || error "lseek failed"
+	lost_object_recreated ${files[@]}
+}
+run_test 12l "fiemap, ladvise and seek of object lost in MDT and OST failover"
+
+test_12m() {
+	lost_object_check_env
+
+	local dir=$DIR/$tdir
+	local file=$dir/$tfile
+	local log=$TMP/$tfile.ost.log
+	local oid
+	local seq
+
+	mount_client $MOUNT2 || error "can't mount $MOUNT2"
+	stack_trap "umount_client $MOUNT2"
+	lost_object_prepare $dir
+	$LFS setstripe -o 0 $file || error "can't create $file"
+	read seq oid < <(ost_object_id $file)
+
+	lost_object_failover
+	wait_recovery_complete mds1 || error "MDT recovery not done"
+
+	# keep the data dirty in one client while another unlinks the file,
+	# so that only the OST destroy can discard it; a truncate would
+	# recreate the object
+	dd if=/dev/zero of=$file bs=4096 count=1 conv=notrunc ||
+		error "write failed"
+	rm $DIR2/$tdir/$tfile || error "can't unlink $tfile"
+	wait_delete_completed_mds || error "destroy not sent"
+	sync
+	cancel_lru_locks osc
+
+	lost_object_log $log
+	stack_trap "rm -f $log"
+	! grep "recreating objects [0-9]* to $oid of seq $seq" $log ||
+		error "write recreated object $seq:$oid of unlinked $file"
+	clients_up || error "clients_up failed"
+}
+run_test 12m "destroy of object lost in MDT and OST failover discards data"
+
 test_13() {
 	(( $OST1_VERSION >= $(version_code 2.17.57) )) ||
 		skip "need OST >= 2.17.57 for merged recovery statistics"

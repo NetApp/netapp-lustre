@@ -926,8 +926,14 @@ int ofd_destroy_by_fid(const struct lu_env *env, struct ofd_device *ofd,
 	ENTRY;
 
 	fo = ofd_object_find_exists(env, ofd, fid);
-	if (IS_ERR(fo))
-		RETURN(PTR_ERR(fo));
+	if (IS_ERR(fo)) {
+		/* a write from a client caching data for a lost object would
+		 * recreate it
+		 */
+		if (PTR_ERR(fo) != -ENOENT || !ofd_object_lost(env, ofd, fid))
+			RETURN(PTR_ERR(fo));
+		fo = NULL;
+	}
 
 	/*
 	 * Tell the clients that the object is gone now and that they should
@@ -943,16 +949,17 @@ int ofd_destroy_by_fid(const struct lu_env *env, struct ofd_device *ofd,
 	if (rc == ELDLM_OK) {
 		ldlm_lock_decref(&lockh, LCK_PW);
 
-		LASSERT(fo != NULL);
-
-		rc = ofd_destroy(env, fo, orphan);
+		if (!fo)
+			fo = ofd_object_find_exists(env, ofd, fid);
+		rc = IS_ERR(fo) ? PTR_ERR(fo) : ofd_destroy(env, fo, orphan);
 		EXIT;
 	} else if (rc == -EAGAIN) {
 		CDEBUG(D_HA, "%s: Object "DFID" is locked, skiping destroy\n",
 		       ofd->ofd_osd_exp->exp_obd->obd_name, PFID(fid));
 		rc = -EIO;
 	}
-	ofd_object_put(env, fo);
+	if (!IS_ERR_OR_NULL(fo))
+		ofd_object_put(env, fo);
 	RETURN(rc);
 }
 

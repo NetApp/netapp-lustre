@@ -901,11 +901,13 @@ int ofd_fiemap_get(const struct lu_env *env, struct ofd_device *ofd,
 	struct ofd_object	*fo;
 	int			 rc;
 
-	fo = ofd_object_find(env, ofd, fid);
+	fo = ofd_object_find_recreate(env, ofd, fid);
 	if (IS_ERR(fo)) {
-		CERROR("%s: error finding object "DFID"\n",
-		       ofd_name(ofd), PFID(fid));
-		return PTR_ERR(fo);
+		rc = PTR_ERR(fo);
+		if (rc != -ENOENT)
+			CERROR("%s: error finding object "DFID": rc = %d\n",
+			       ofd_name(ofd), PFID(fid), rc);
+		return rc;
 	}
 
 	ofd_read_lock(env, fo);
@@ -1298,7 +1300,7 @@ static int ofd_getattr_hdl(struct tgt_session_info *tsi)
 			RETURN(rc);
 	}
 
-	fo = ofd_object_find_exists(tsi->tsi_env, ofd, &tsi->tsi_fid);
+	fo = ofd_object_find_recreate(tsi->tsi_env, ofd, &tsi->tsi_fid);
 	if (IS_ERR(fo))
 		GOTO(out, rc = PTR_ERR(fo));
 
@@ -1398,7 +1400,7 @@ static int ofd_setattr_hdl(struct tgt_session_info *tsi)
 		RETURN(-EPERM);
 	}
 
-	fo = ofd_object_find_exists(tsi->tsi_env, ofd, &tsi->tsi_fid);
+	fo = ofd_object_find_recreate(tsi->tsi_env, ofd, &tsi->tsi_fid);
 	if (IS_ERR(fo))
 		GOTO(out, rc = PTR_ERR(fo));
 
@@ -1607,8 +1609,9 @@ static int ofd_create_hdl(struct tgt_session_info *tsi)
 			       ofd_seq_last_oid(oseq));
 			GOTO(out_nolock, rc = -EINVAL);
 		}
-		/* Do nothing here, we re-create objects during recovery
-		 * upon write replay, see ofd_preprw_write() */
+		/* Do nothing here, replayed requests recreate the objects
+		 * they need, see ofd_object_recreate()
+		 */
 		GOTO(out_nolock, rc = 0);
 	}
 	/* former ofd_handle_precreate */
@@ -1680,7 +1683,7 @@ static int ofd_create_hdl(struct tgt_session_info *tsi)
 		} else {
 			diff = oid - ofd_seq_last_oid(oseq);
 			/* Do sync create if the seq is about to used up */
-			sync_trans = ofd_seq_is_exhausted(ofd, oa);
+			sync_trans = ofd_seq_is_exhausted(ofd, &oa->o_oi);
 			if (sync_trans < 0)
 				GOTO(out, rc = sync_trans);
 
@@ -1822,8 +1825,7 @@ static int ofd_destroy_hdl(struct tgt_session_info *tsi)
 	const struct ost_body	*body = tsi->tsi_ost_body;
 	struct ost_body		*repbody;
 	struct ofd_device	*ofd = ofd_exp(tsi->tsi_exp);
-	struct ofd_thread_info	*fti = tsi2ofd_info(tsi);
-	struct lu_fid		*fid = &fti->fti_fid;
+	struct lu_fid		 fid;
 	ktime_t			 kstart = ktime_get();
 	u64			 oid;
 	u32			 count;
@@ -1846,7 +1848,7 @@ static int ofd_destroy_hdl(struct tgt_session_info *tsi)
 		ldlm_request_cancel(tgt_ses_req(tsi), dlm, 0, LATF_SKIP);
 	}
 
-	*fid = body->oa.o_oi.oi_fid;
+	fid = body->oa.o_oi.oi_fid;
 	oid = ostid_id(&body->oa.o_oi);
 	LASSERT(oid != 0);
 
@@ -1864,23 +1866,23 @@ static int ofd_destroy_hdl(struct tgt_session_info *tsi)
 	while (count > 0) {
 		int lrc;
 
-		lrc = ofd_destroy_by_fid(tsi->tsi_env, ofd, fid, 0);
+		lrc = ofd_destroy_by_fid(tsi->tsi_env, ofd, &fid, 0);
 		if (lrc == -ENOENT) {
 			CDEBUG(D_INODE,
 			       "%s: destroying non-existent object "DFID"\n",
-			       ofd_name(ofd), PFID(fid));
+			       ofd_name(ofd), PFID(&fid));
 			/* rewrite rc with -ENOENT only if it is 0 */
 			if (rc == 0)
 				rc = lrc;
 		} else if (lrc != 0) {
 			CERROR("%s: error destroying object "DFID": %d\n",
-			       ofd_name(ofd), PFID(fid), lrc);
+			       ofd_name(ofd), PFID(&fid), lrc);
 			rc = lrc;
 		}
 
 		count--;
 		oid++;
-		lrc = fid_set_id(fid, oid);
+		lrc = fid_set_id(&fid, oid);
 		if (unlikely(lrc != 0 && count > 0))
 			GOTO(out, rc = lrc);
 	}
@@ -1891,7 +1893,7 @@ static int ofd_destroy_hdl(struct tgt_session_info *tsi)
 	GOTO(out, rc);
 
 out:
-	fid_to_ostid(fid, &repbody->oa.o_oi);
+	fid_to_ostid(&fid, &repbody->oa.o_oi);
 	return rc;
 }
 
@@ -1960,7 +1962,7 @@ static int ofd_sync_hdl(struct tgt_session_info *tsi)
 
 	/* if no objid is specified, it means "sync whole filesystem" */
 	if (!fid_is_zero(&tsi->tsi_fid)) {
-		fo = ofd_object_find_exists(tsi->tsi_env, ofd, &tsi->tsi_fid);
+		fo = ofd_object_find_recreate(tsi->tsi_env, ofd, &tsi->tsi_fid);
 		if (IS_ERR(fo))
 			RETURN(PTR_ERR(fo));
 	}
@@ -2094,8 +2096,8 @@ static int ofd_fallocate_hdl(struct tgt_session_info *tsi)
 			RETURN(rc);
 	}
 
-	fo = ofd_object_find_exists(tsi->tsi_env, ofd_exp(tsi->tsi_exp),
-				    &tsi->tsi_fid);
+	fo = ofd_object_find_recreate(tsi->tsi_env, ofd_exp(tsi->tsi_exp),
+				      &tsi->tsi_fid);
 	if (IS_ERR(fo))
 		GOTO(out, rc = PTR_ERR(fo));
 
@@ -2211,8 +2213,8 @@ static int ofd_punch_hdl(struct tgt_session_info *tsi)
 	       PFID(&tsi->tsi_fid),
 	       oa->o_valid, start, end);
 
-	fo = ofd_object_find_exists(tsi->tsi_env, ofd_exp(tsi->tsi_exp),
-				    &tsi->tsi_fid);
+	fo = ofd_object_find_recreate(tsi->tsi_env, ofd_exp(tsi->tsi_exp),
+				      &tsi->tsi_fid);
 	if (IS_ERR(fo))
 		GOTO(out, rc = PTR_ERR(fo));
 
@@ -2390,6 +2392,14 @@ static int ofd_ladvise_hdl(struct tgt_session_info *tsi)
 		RETURN(rc);
 	}
 	LASSERT(fo != NULL);
+
+	if (!ofd_object_exists(fo)) {
+		rc = ofd_object_recreate(env, ofd, &info->fti_fid);
+		if (rc) {
+			ofd_object_put(env, fo);
+			RETURN(rc);
+		}
+	}
 	dob = ofd_object_child(fo);
 
 	if (exp->exp_connection &&
@@ -2912,6 +2922,30 @@ static void ofd_hp_punch(struct tgt_session_info *tsi)
 	tgt_ses_req(tsi)->rq_ops = &ofd_hpreq_punch;
 }
 
+/**
+ * ofd_lseek_hdl() - OFD request handler for OST_SEEK RPC.
+ * @tsi: target session environment for this request
+ *
+ * Recreate the object first if it was lost in an OST restart, then let
+ * tgt_lseek() do the work.
+ *
+ * Return:
+ * * %0 if successful
+ * * %negative value on error
+ */
+static int ofd_lseek_hdl(struct tgt_session_info *tsi)
+{
+	struct ofd_object *fo;
+
+	fo = ofd_object_find_recreate(tsi->tsi_env, ofd_exp(tsi->tsi_exp),
+				      &tsi->tsi_fid);
+	if (IS_ERR(fo))
+		return PTR_ERR(fo);
+	ofd_object_put(tsi->tsi_env, fo);
+
+	return tgt_lseek(tsi);
+}
+
 #define OBD_FAIL_OST_READ_NET	OBD_FAIL_OST_BRW_NET
 #define OBD_FAIL_OST_WRITE_NET	OBD_FAIL_OST_BRW_NET
 #define OST_BRW_READ	OST_READ
@@ -2956,7 +2990,7 @@ TGT_OST_HDL(HAS_BODY | HAS_REPLY,	OST_SYNC,	ofd_sync_hdl),
 TGT_OST_HDL(0,	OST_QUOTACTL,	ofd_quotactl),
 TGT_OST_HDL(HAS_BODY | HAS_REPLY, OST_LADVISE,	ofd_ladvise_hdl),
 TGT_OST_HDL(HAS_BODY | HAS_REPLY | IS_MUTABLE, OST_FALLOCATE, ofd_fallocate_hdl),
-TGT_OST_HDL(HAS_BODY | HAS_REPLY, OST_SEEK, tgt_lseek),
+TGT_OST_HDL(HAS_BODY | HAS_REPLY, OST_SEEK, ofd_lseek_hdl),
 };
 
 static struct tgt_opc_slice ofd_common_slice[] = {

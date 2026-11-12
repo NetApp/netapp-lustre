@@ -77,7 +77,10 @@ if [[ -f ${modpkg}/${modpath}/ksocklnd.ko ]] ; then
     dpkg-deb --root-owner-group --build ${sockpkg}
     cp ${VERBOSE} ${sockpkg}.deb ${origin}
 fi
-if [[ -f ${modpkg}/${modpath}/ko2iblnd.ko ]] ; then
+# With only the in-kernel o2iblnd built, install makes ko2iblnd.ko a symlink to
+# in-kernel-ko2iblnd.ko (autoMakefile.am): there is no external o2iblnd to
+# package, and the symlink alone would dangle.
+if [[ -f ${modpkg}/${modpath}/ko2iblnd.ko && ! -L ${modpkg}/${modpath}/ko2iblnd.ko ]] ; then
     [[ x${VERBOSE} = 'x-v' ]] && echo "Repackage ko2iblnd.ko"
     mv ${modpkg}/${modpath}/ko2iblnd.ko ${o2ibpkg}/${modpath}/
     cp ${modpkg}/DEBIAN/* ${o2ibpkg}/DEBIAN
@@ -90,6 +93,8 @@ fi
 if [[ -f ${modpkg}/${modpath}/in-kernel-ko2iblnd.ko ]] ; then
     [[ x${VERBOSE} = 'x-v' ]] && echo "Repackage in-kernel-ko2iblnd.ko as ko2iblnd.ko"
     mv ${modpkg}/${modpath}/in-kernel-ko2iblnd.ko ${in_kernel_o2ibpkg}/${modpath}/ko2iblnd.ko
+    # that package provides ko2iblnd.ko itself: drop the install symlink to it
+    [[ -L ${modpkg}/${modpath}/ko2iblnd.ko ]] && rm -f ${modpkg}/${modpath}/ko2iblnd.ko
     cp ${modpkg}/DEBIAN/* ${in_kernel_o2ibpkg}/DEBIAN
     grep in-kernel-ko2iblnd.ko ${modpkg}/DEBIAN/md5sums > ${in_kernel_o2ibpkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \

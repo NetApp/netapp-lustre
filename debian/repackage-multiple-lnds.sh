@@ -15,7 +15,10 @@ in_kernel_o2ibpkg="lustre-lnet-module-in-kernel-o2iblnd-${KVERS}_${VER}_${arch}"
 
 VERBOSE=''
 
-# expand the modules package:
+# expand the modules package, in a new work directory: nothing else creates
+# it, and ar does not unpack a DEBIAN directory, so create that as well
+rm -rf debian/tmp/re-pkg
+mkdir -p debian/tmp/re-pkg/${modpkg}/DEBIAN
 cd debian/tmp/re-pkg/${modpkg}
 ar x ../../../../$LMDEB
 cd DEBIAN; tar xf ../control.tar*; cd ..

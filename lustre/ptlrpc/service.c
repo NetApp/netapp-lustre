@@ -1004,11 +1004,15 @@ void ptlrpc_server_drop_request(struct ptlrpc_request *req)
 			    (svc->srv_nrqbds_max != 0 &&
 			     svcpt->scp_nrqbds_total > svc->srv_nrqbds_max) ||
 			    test_req_buffer_pressure) {
-				/* like in ptlrpc_free_rqbd() */
 				svcpt->scp_nrqbds_total--;
-				OBD_FREE_LARGE(rqbd->rqbd_buffer,
-					       svc->srv_buf_size);
-				OBD_FREE_PTR(rqbd);
+				/*
+				 * The buffer may be vmalloc()ed, and vfree()
+				 * can reschedule, so never free it under
+				 * scp_lock (LU-0000).
+				 */
+				spin_unlock(&svcpt->scp_lock);
+				ptlrpc_free_rqbd(rqbd);
+				spin_lock(&svcpt->scp_lock);
 			} else {
 				list_add_tail(&rqbd->rqbd_list,
 					      &svcpt->scp_rqbd_idle);

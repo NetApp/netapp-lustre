@@ -54,7 +54,7 @@ if [[ -f ${modpkg}/${modpath}/kkfilnd.ko ]] ; then
     grep kkfilnd.ko ${modpkg}/DEBIAN/md5sums > ${kfipkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \
         ../../control-lnet-kfilnd.in > ${kfipkg}/DEBIAN/control
-    dpkg-deb --build ${kfipkg}
+    dpkg-deb --root-owner-group --build ${kfipkg}
     cp ${VERBOSE} ${kfipkg}.deb ${origin}
 fi
 if [[ -f ${modpkg}/${modpath}/kgnilnd.ko ]] ; then
@@ -64,7 +64,7 @@ if [[ -f ${modpkg}/${modpath}/kgnilnd.ko ]] ; then
     grep kgnilnd.ko ${modpkg}/DEBIAN/md5sums > ${gnipkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \
         ../../control-lnet-gnilnd.in > ${gnipkg}/DEBIAN/control
-    dpkg-deb --build ${gnipkg}
+    dpkg-deb --root-owner-group --build ${gnipkg}
     cp ${VERBOSE} ${gnipkg}.deb ${origin}
 fi
 if [[ -f ${modpkg}/${modpath}/ksocklnd.ko ]] ; then
@@ -74,7 +74,7 @@ if [[ -f ${modpkg}/${modpath}/ksocklnd.ko ]] ; then
     grep ksocklnd.ko ${modpkg}/DEBIAN/md5sums > ${sockpkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \
         ../../control-lnet-socklnd.in > ${sockpkg}/DEBIAN/control
-    dpkg-deb --build ${sockpkg}
+    dpkg-deb --root-owner-group --build ${sockpkg}
     cp ${VERBOSE} ${sockpkg}.deb ${origin}
 fi
 if [[ -f ${modpkg}/${modpath}/ko2iblnd.ko ]] ; then
@@ -84,7 +84,7 @@ if [[ -f ${modpkg}/${modpath}/ko2iblnd.ko ]] ; then
     grep ko2iblnd.ko ${modpkg}/DEBIAN/md5sums > ${o2ibpkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \
         ../../control-lnet-o2iblnd.in > ${o2ibpkg}/DEBIAN/control
-    dpkg-deb --build ${o2ibpkg}
+    dpkg-deb --root-owner-group --build ${o2ibpkg}
     cp ${VERBOSE} ${o2ibpkg}.deb ${origin}
 fi
 if [[ -f ${modpkg}/${modpath}/in-kernel-ko2iblnd.ko ]] ; then
@@ -94,10 +94,10 @@ if [[ -f ${modpkg}/${modpath}/in-kernel-ko2iblnd.ko ]] ; then
     grep in-kernel-ko2iblnd.ko ${modpkg}/DEBIAN/md5sums > ${in_kernel_o2ibpkg}/DEBIAN/md5sums
     sed -e "s:_KVERS_:${KVERS}:g" -e "s:_VERS_:${VER}:g" -e "s:_ARCH_:${arch}:g" \
         ../../control-lnet-in-kernel-o2iblnd.in > ${in_kernel_o2ibpkg}/DEBIAN/control
-    dpkg-deb --build ${in_kernel_o2ibpkg}
+    dpkg-deb --root-owner-group --build ${in_kernel_o2ibpkg}
     cp ${VERBOSE} ${in_kernel_o2ibpkg}.deb ${origin}
 fi
 
 # Rebuilding lustre-[client|server]-modules without lnet lnd drivers
-dpkg-deb --build ${modpkg}
+dpkg-deb --root-owner-group --build ${modpkg}
 cp ${VERBOSE} ${modpkg}.deb ${origin}
